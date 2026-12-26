@@ -161,36 +161,50 @@ jobs:
 
       - name: Fetch Android Clang
         run: |
-          mkdir -p clang
-          CV="${{ github.event.inputs.clang_ver }}"
-          REV="${CV#clang-}"
-          got=0
-          fetch() {
-            for try in 1 2 3; do
-              if curl -fsSL --retry 3 --retry-delay 2 "$1" -o c.tar.gz \
-                 && file c.tar.gz | grep -q gzip; then return 0; fi
-              echo "   retry $try failed"; sleep 3
-            done
-            return 1
-          }
-          BRANCHES="mirror-goog-llvm-${REV}-release android16-release android15-release android14-release android13-release android12-release main master"
-          for BR in $BRANCHES; do
-            URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$BR/$CV.tar.gz"
-            echo "Trying $BR ..."
-            if fetch "$URL"; then
-              tar -xzf c.tar.gz -C clang && got=1 && echo "OK from $BR" && break
+          set -e
+          rm -rf clang c.tar.gz
+          mkdir -p clang/bin
+
+          UBUNTU_CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME:-jammy}")"
+          LLVM_VER="18"
+
+          install_llvm_apt() {
+            echo "Installing LLVM ${LLVM_VER} + aarch64 binutils + pahole via apt..."
+            sudo apt-get update -y
+            sudo apt-get install -y --no-install-recommends \
+              ca-certificates curl gnupg lsb-release software-properties-common \
+              binutils-aarch64-linux-gnu dwarves pahole make bc flex bison libssl-dev libelf-dev
+
+            if ! sudo apt-get install -y --no-install-recommends \
+              "clang-${LLVM_VER}" "lld-${LLVM_VER}" "llvm-${LLVM_VER}"; then
+              curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+                | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+              echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/${UBUNTU_CODENAME}/ llvm-toolchain-${UBUNTU_CODENAME}-${LLVM_VER} main" \
+                | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+              sudo apt-get update -y
+              sudo apt-get install -y --no-install-recommends \
+                "clang-${LLVM_VER}" "lld-${LLVM_VER}" "llvm-${LLVM_VER}"
             fi
-            rm -f c.tar.gz
-          done
-          if [ "$got" != "1" ]; then
-            echo "Fallback: installing clang/lld/pahole from apt"
-            sudo apt-get update -y && sudo apt-get install -y clang lld llvm pahole
-            mkdir -p clang/bin
-            ln -sf "$(which clang)" clang/bin/clang
-            ln -sf "$(which ld.lld)" clang/bin/ld.lld
-            got=1
-          fi
+
+            for tool in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-strip; do
+              src="$(command -v "${tool}-${LLVM_VER}" || command -v "${tool}" || true)"
+              if [ -n "$src" ]; then
+                ln -sf "$src" "clang/bin/${tool}"
+              fi
+            done
+
+            if command -v aarch64-linux-gnu-ld >/dev/null 2>&1; then
+              ln -sf "$(command -v aarch64-linux-gnu-ld)" "clang/bin/aarch64-linux-gnu-ld"
+            fi
+          }
+
+          install_llvm_apt
+
+          export PATH="$PWD/clang/bin:$PATH"
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
           clang/bin/clang --version
+          clang/bin/ld.lld --version
+          pahole --version || true
 
       - name: Sanity-check workflow shell blocks
         run: |
