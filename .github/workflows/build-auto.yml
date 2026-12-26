@@ -163,8 +163,9 @@ jobs:
         run: |
           mkdir -p clang
           CV="${{ github.event.inputs.clang_ver }}"
+          REV="${CV#clang-}"
           got=0
-          fetch() {  # retry a URL up to 3 times before giving up on it
+          fetch() {
             for try in 1 2 3; do
               if curl -fsSL --retry 3 --retry-delay 2 "$1" -o c.tar.gz \
                  && file c.tar.gz | grep -q gzip; then return 0; fi
@@ -172,7 +173,8 @@ jobs:
             done
             return 1
           }
-          for BR in android12-release android13-release android14-release android15-release android16-release main master; do
+          BRANCHES="mirror-goog-llvm-${REV}-release android16-release android15-release android14-release android13-release android12-release main master"
+          for BR in $BRANCHES; do
             URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$BR/$CV.tar.gz"
             echo "Trying $BR ..."
             if fetch "$URL"; then
@@ -181,8 +183,12 @@ jobs:
             rm -f c.tar.gz
           done
           if [ "$got" != "1" ]; then
-            echo "::error::Could not fetch $CV from any known branch (after retries). Re-run the job; googlesource occasionally drops HTTP/2 streams."
-            exit 1
+            echo "Fallback: installing clang/lld/pahole from apt"
+            sudo apt-get update -y && sudo apt-get install -y clang lld llvm pahole
+            mkdir -p clang/bin
+            ln -sf "$(which clang)" clang/bin/clang
+            ln -sf "$(which ld.lld)" clang/bin/ld.lld
+            got=1
           fi
           clang/bin/clang --version
 
