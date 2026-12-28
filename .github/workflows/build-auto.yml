@@ -65,7 +65,7 @@ jobs:
 
           mkdir -p clang/bin
           for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-strip; do
-            src="$(command -v "${t}-18" \vert{}\vert{} command -v "$t" || true)"
+            src="$(command -v "${t}-18" || command -v "$t" || true)"
             [ -n "$src" ] && ln -sf "$src" "clang/bin/$t"
           done
           echo "$PWD/clang/bin" >> "$GITHUB_PATH"
@@ -106,12 +106,12 @@ jobs:
           case "$H" in
             ""|auto|AUTO|tip|latest|head|HEAD)
               JSON=$(curl -sf "https://android.googlesource.com/kernel/common/+log/refs/heads/$BR?n=1&format=JSON" | tail -n +2)
-              H=$(printf '\%s' "$JSON" | grep -o '"commit": *"[0-9a-f]\{40\}"' | head -1 | grep -o '[0-9a-f]\{40\}')
+              H=$(printf '%s' "$JSON" | grep -o '"commit": *"[0-9a-f]\{40\}"' | head -1 | grep -o '[0-9a-f]\{40\}')
               [ -n "$H" ] || { echo "::error::Failed to resolve tip for $BR"; exit 1; }
               ;;
           esac
-          CODE=$(curl -s -o /dev/null -w '\%{http_code}' "https://android.googlesource.com/kernel/common/+/$H")
-          [ "$CODE" = "200" ] || { echo "::error::Commit $H not found (HTTP$CODE)"; exit 1; }
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "https://android.googlesource.com/kernel/common/+/$H")
+          [ "$CODE" = "200" ] || { echo "::error::Commit $H not found (HTTP $CODE)"; exit 1; }
           echo "KCOMMIT=$H" >> "$GITHUB_ENV"
           echo "Resolved KCOMMIT=$H"
 
@@ -177,4 +177,152 @@ jobs:
               printf '%s\n' CONFIG_WLAN_VENDOR_ATH=y CONFIG_ATH9K_HW=m CONFIG_ATH9K_COMMON=m \
                 CONFIG_ATH9K_HTC=m >> arch/arm64/configs/gki_defconfig ;;
             rtl8xxxu)
-              printf '%s\n' CONFIG_WLAN_VENDOR_REALTEK=y CONFIG_RTL8XXXU=m CONFIG_RTL8XXXU_UNTESTED=y >> arch/arm6
+              printf '%s\n' CONFIG_WLAN_VENDOR_REALTEK=y CONFIG_RTL8XXXU=m CONFIG_RTL8XXXU_UNTESTED=y >> arch/arm64/configs/gki_defconfig ;;
+            rtl88xxau_oot)
+              : ;;
+            *)
+              echo "::error::Unknown driver $DRIVER"; exit 1 ;;
+          esac
+
+          make LLVM=1 ARCH=arm64 O=out gki_defconfig
+
+          if [ "$BTF" = "y" ]; then
+            ./scripts/config --file out/.config -e DEBUG_INFO_BTF -e DEBUG_INFO_BTF_MODULES
+          else
+            ./scripts/config --file out/.config -d DEBUG_INFO_BTF -d DEBUG_INFO_BTF_MODULES
+          fi
+
+          case "$LTO" in
+            thin) ./scripts/config --file out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN -d LTO_NONE ;;
+            none) ./scripts/config --file out/.config -d LTO_CLANG_FULL -d LTO_CLANG_THIN -e LTO_NONE ;;
+            full) ./scripts/config --file out/.config -e LTO_CLANG_FULL -d LTO_CLANG_THIN -d LTO_NONE ;;
+            *)    echo "::error::Unknown LTO mode $LTO"; exit 1 ;;
+          esac
+
+          make LLVM=1 ARCH=arm64 O=out olddefconfig
+          grep -E "CONFIG_(DEBUG_INFO_BTF|LTO_CLANG)" out/.config || true
+
+      - name: Add swap
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+
+      - name: Build kernel & modules (BTF-aware)
+        working-directory: ks
+        env:
+          BTF: ${{ github.event.inputs.btf }}
+        run: |
+          set -euo pipefail
+          make LLVM=1 ARCH=arm64 O=out modules_prepare
+          if [ "$BTF" = "y" ]; then
+            if ! make LLVM=1 ARCH=arm64 O=out vmlinux modules -j"$(nproc)"; then
+              echo "::error::BTF/vmlinux build failed; checking pahole & ELF sections"
+              pahole --version || true
+              [ -f out/.tmp_vmlinux.btf ] && readelf -S out/.tmp_vmlinux.btf | grep -i btf || true
+              exit 1
+            fi
+          else
+            make LLVM=1 ARCH=arm64 O=out modules -j"$(nproc)"
+          fi
+
+      - name: Build out-of-tree Realtek driver
+        if: ${{ github.event.inputs.driver == 'rtl88xxau_oot' }}
+        env:
+          OOT_REPO: ${{ github.event.inputs.oot_repo }}
+          OOT_BRANCH: ${{ github.event.inputs.oot_branch }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 -b "$OOT_BRANCH" "$OOT_REPO" oot || git clone --depth 1 "$OOT_REPO" oot
+          make -C oot -j"$(nproc)" \
+            KSRC="$GITHUB_WORKSPACE/ks/out" \
+            ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 CC=clang LD=ld.lld
+          find oot -name "*.ko" -exec ls -la {} \;
+
+      - name: Collect modules & package
+        id: pkg
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p ko
+          find ks/out -name "*.ko" \( \
+            -name "mac80211.ko" -o -name "cfg80211.ko" -o \
+            -name "mt76*.ko" -o -name "mt7601u.ko" -o -name "rt2*.ko" -o -name "rt2800*.ko" -o \
+            -name "ath*.ko" -o -name "rtl8xxxu.ko" \) -exec cp {} ko/ \; 2>/dev/null || true
+          find oot -name "*.ko" -exec cp {} ko/ \; 2>/dev/null || true
+          [ -f ks/out/Module.symvers ] && cp ks/out/Module.symvers ko/ || true
+
+          COMMIT="${KCOMMIT:-}"
+          case "$COMMIT" in
+            ""|*[!0-9a-fA-F]*) echo "no valid commit, skip pkg"; exit 0 ;;
+          esac
+          SHORT="${COMMIT:0:12}"
+          DRIVER="${{ github.event.inputs.driver }}"
+
+          case "$DRIVER" in
+            mt76x2u)   DRVNAME=mt76x2u;   LEAF=mt76x2u.ko;   FW="mediatek/mt7662.bin mediatek/mt7662_rom_patch.bin"; USBID="0e8d:7612" ;;
+            mt76x0u)   DRVNAME=mt76x0u;   LEAF=mt76x0u.ko;   FW="mediatek/mt7610u.bin"; USBID="0e8d:7610" ;;
+            mt7601u)   DRVNAME=mt7601u;   LEAF=mt7601u.ko;   FW="mediatek/mt7601u.bin"; USBID="148f:7601" ;;
+            rt2800usb) DRVNAME=rt2800usb; LEAF=rt2800usb.ko; FW=""; USBID="148f:5370" ;;
+            ath9k_htc) DRVNAME=ath9k_htc; LEAF=ath9k_htc.ko; FW="ath9k_htc/htc_9271-1.4.0.fw ath9k_htc/htc_7010-1.4.0.fw"; USBID="0cf3:9271" ;;
+            rtl8xxxu)  DRVNAME=rtl8xxxu;  LEAF=rtl8xxxu.ko;  FW="rtlwifi/rtl8188eufw.bin rtlwifi/rtl8192eu_nic.bin rtlwifi/rtl8192cufw_TMSC.bin"; USBID="0bda:8179" ;;
+            *) echo "skip packaging for $DRIVER"; exit 0 ;;
+          esac
+          [ -n "${{ github.event.inputs.usb_id }}" ] && USBID="${{ github.event.inputs.usb_id }}"
+
+          PKG="pkg"
+          rm -rf "$PKG"
+          mkdir -p "$PKG/modules" "$PKG/firmware" "$PKG/META-INF/com/google/android"
+          cp ko/*.ko "$PKG/modules/" 2>/dev/null || true
+          rm -f "$PKG/modules/cfg80211.ko"
+          [ -f ko/Module.symvers ] && cp ko/Module.symvers "$PKG/modules/"
+
+          LF="https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main"
+          for f in $FW; do
+            mkdir -p "$PKG/firmware/$(dirname "$f")"
+            if curl -fsSL "$LF/$f" -o "$PKG/firmware/$f"; then
+              cp "$PKG/firmware/$f" "$PKG/firmware/$(basename "$f")"
+            fi
+          done
+
+          cat > "$PKG/module.prop" <<PROP
+          id=gki_usb_wifi_${SHORT}_${DRIVER}
+          name=GKI USB Wi-Fi (${DRIVER})
+          version=${SHORT}
+          versionCode=1
+          author=markatsos
+          description=Loads ${DRIVER} on ACK commit ${SHORT}. Match module_layout CRC.
+          actionIcon=
+          PROP
+
+          sed -e "s|__USB_ID__|$USBID|" -e "s|__DRV_KO__|$LEAF|" -e "s|__DRV_NAME__|$DRVNAME|" \
+            packaging/service.sh > "$PKG/service.sh"
+          cp packaging/uninstall.sh packaging/action.sh "$PKG/"
+          chmod 755 "$PKG/service.sh" "$PKG/uninstall.sh" "$PKG/action.sh"
+
+          cat > "$PKG/META-INF/com/google/android/update-binary" <<'UB'
+          #!/sbin/sh
+          umask 022
+          OUTFD=$2; ZIP=$3
+          . /data/adb/magisk/util_functions.sh 2>/dev/null || true
+          install_module
+          exit 0
+          UB
+          echo "#MAGISK" > "$PKG/META-INF/com/google/android/updater-script"
+          echo "zipname=gki-usb-wifi-${SHORT}-${DRIVER}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload module zip tree
+        if: ${{ steps.pkg.outputs.zipname != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.zipname }}
+          path: pkg/
+
+      - name: Upload raw modules (debug)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: modules-debug
+          path: ko/
